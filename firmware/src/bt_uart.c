@@ -3,7 +3,7 @@
 
 void BT_Init(void) {
   SYSCTL_RCGCUART_R |= 0x02;  // enable clock for uart 1
-  SYSCTL_RCGCGPIO_R = | 0X02; // enable clock for portB
+  SYSCTL_RCGCGPIO_R |= 0X02; // enable clock for portB
   GPIO_PORTB_AFSEL_R |= 0x03; // enable pb0 and pb1 for ALternate function not
                               // just a digital pin(NORMAL GPIO)
   GPIO_PORTB_PCTL_R = (GPIO_PORTB_PCTL_R & ~0x000000FFU) |
