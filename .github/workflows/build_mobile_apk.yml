@@ -1,0 +1,57 @@
+name: Build SmartHome Android APK
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'mobile_app/**'
+      - '.github/workflows/build_mobile_apk.yml'
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Generate Gradle wrapper scripts without overwriting custom Android files
+        run: |
+          flutter create /tmp/flutter_skel --platforms=android --org com.asu
+          cp /tmp/flutter_skel/android/gradlew mobile_app/android/gradlew
+          cp /tmp/flutter_skel/android/gradlew.bat mobile_app/android/gradlew.bat
+          mkdir -p mobile_app/android/gradle/wrapper
+          cp /tmp/flutter_skel/android/gradle/wrapper/gradle-wrapper.jar mobile_app/android/gradle/wrapper/gradle-wrapper.jar
+          chmod +x mobile_app/android/gradlew
+
+      - name: Install Flutter packages
+        working-directory: mobile_app
+        run: flutter pub get
+
+      - name: Analyze Dart code
+        working-directory: mobile_app
+        run: flutter analyze --no-fatal-infos
+
+      - name: Build Android Release APK
+        working-directory: mobile_app
+        run: flutter build apk --release
+
+      - name: Upload SmartHome APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SmartHome-Android-APK
+          path: mobile_app/build/app/outputs/flutter-apk/app-release.apk
+          retention-days: 30

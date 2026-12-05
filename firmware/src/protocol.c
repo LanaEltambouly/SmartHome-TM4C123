@@ -2,10 +2,14 @@
 #include "bt_uart.h"
 #include "gpio_io.h"
 #include "temp_timer.h"
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+
 static SystemState_t system_state;
+
+static void SendTemp(int16_t temp_tenths_c);
 
 void Protocol_Init(void) {
   system_state.lamp_on = false;
@@ -22,35 +26,50 @@ void Protocol_ProcessCommand(const char *line) {
   }
   if (strcmp(line, "LAMP:1") == 0) {
     system_state.lamp_on = true;
-    Relay_SetLamp(false);
+    Relay_SetLamp(true);
   } else if (strcmp(line, "LAMP:0") == 0) {
     system_state.lamp_on = false;
-    Relay_SetLamp(true);
+    Relay_SetLamp(false);
   } else if (strcmp(line, "PLUG:1") == 0) {
     system_state.plug_on = true;
-    Relay_SetPlug(false);
-  } else if (strcmp(line, "PLUG:0") == 0) {
-    system_state.lamp_on = false;
     Relay_SetPlug(true);
+  } else if (strcmp(line, "PLUG:0") == 0) {
+    system_state.plug_on = false;
+    Relay_SetPlug(false);
   } else if (strncmp(line, "LIMIT:", 6U) == 0) {
-    char limit[4];
-    strcpy(limit, line + 6);
-    int i = atoi(limit);
-    system_state.temp_limit_c = i;
-    if (system_state.temp_tenths_c > system_state.temp_limit_c * 10)
-      system_state.alarm_active = 1;
-    else
-      system_state.alarm_active = 0;
+    const char *num_str = line + 6;
+    if ((*num_str != '-') && ((*num_str < '0') || (*num_str > '9'))) {
+      return;
+    }
+    char *endptr = NULL;
+    long parsed = strtol(num_str, &endptr, 10);
+    if ((endptr == num_str) || (*endptr != '\0') ||
+        (parsed < -1000L) || (parsed > 1000L)) {
+      return;
+    }
+    system_state.temp_limit_c = (int16_t)parsed;
+
+    char ack[BT_LINE_MAX_LEN + 4U];
+    snprintf(ack, sizeof(ack), "ACK:%s", line);
+    BT_SendLine(ack);
+
+    bool new_alarm =
+        ((int32_t)system_state.temp_tenths_c >
+         (int32_t)system_state.temp_limit_c * 10);
+    if (new_alarm != system_state.alarm_active) {
+      system_state.alarm_active = new_alarm;
+      BT_SendLine(new_alarm ? "ALARM:1" : "ALARM:0");
+    }
+    return;
   } else if (strcmp(line, "STATUS?") == 0) {
     Protocol_SendStatus();
     return;
   } else {
-    printf("Invalid Command");
     return;
   }
 
-  char ack[20] = "ACK:";
-  strcat(ack, line);
+  char ack[BT_LINE_MAX_LEN + 4U];
+  snprintf(ack, sizeof(ack), "ACK:%s", line);
   BT_SendLine(ack);
 }
 
@@ -67,14 +86,14 @@ static void SendTemp(int16_t temp_tenths_c){
 }
 
 void Protocol_OnTempSample(int16_t temp_tenths_c) {
+  system_state.temp_tenths_c = temp_tenths_c;
   SendTemp(temp_tenths_c);
 
-  if (temp_tenths_c > system_state.temp_limit_c * 10) {
-    system_state.alarm_active = true;
-    BT_SendLine("ALARM:1");
-  } else {
-    system_state.alarm_active = false;
-    BT_SendLine("ALARM:0");
+  bool new_alarm =
+      ((int32_t)temp_tenths_c > (int32_t)system_state.temp_limit_c * 10);
+  if (new_alarm != system_state.alarm_active) {
+    system_state.alarm_active = new_alarm;
+    BT_SendLine(new_alarm ? "ALARM:1" : "ALARM:0");
   }
 }
 

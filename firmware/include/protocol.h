@@ -18,7 +18,6 @@ typedef struct {
     bool    alarm_active;     /* true when temp_tenths_c > limit * 10     */
 } SystemState_t;
 
-static void SendTemp(int16_t temp_tenths_c);
 /**
  * @brief Initialize system state with safe boot defaults:
  *        relays OFF, alarm OFF, limit = DEFAULT_TEMP_LIMIT_C,

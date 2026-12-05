@@ -4,6 +4,7 @@
 # Build outputs
 Debug/
 Release/
+ewarm/
 Exe/
 List/
 Obj/
@@ -25,18 +26,14 @@ Obj/
 *.linf
 *.sim
 *.dep
+*.xcl
+*.cout
 
-# IAR workspace / debugger session state (keep .ewp, .eww, .ewt, .icf)
-settings/*.dbgdt
-settings/*.dnx
-settings/*.wsdt
-settings/*.cspy.bat
-settings/*.driver.xcl
-settings/*.general.xcl
-settings/*.jlink
-settings/*.dni
+# IAR workspace / debugger session state (keep .ewp, .eww, .ewd, .icf)
+settings/
 Backup*.ewp
 Backup*.eww
+Backup*.ewd
 Backup*.ewt
 
 # ==========================================

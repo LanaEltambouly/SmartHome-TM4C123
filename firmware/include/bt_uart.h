@@ -4,14 +4,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define RX_BUF_SIZE  128U                 /* Must be a power of 2 */
-#define RX_BUF_MASK  (RX_BUF_SIZE - 1U)   /* 127 (0x7F)           */
-
-static volatile char     rx_buf[RX_BUF_SIZE];
-static volatile uint32_t rx_head = 0;     /* Written ONLY by ISR    */
-static volatile uint32_t rx_tail = 0;     /* Written ONLY by main() */
-static volatile uint32_t lines_pushed = 0;/* Incremented ONLY by ISR    */
-static volatile uint32_t lines_popped = 0;/* Incremented ONLY by main() */
+#define BT_LINE_MAX_LEN 64U
 
 /**
  * @brief Initialize UART1 on PB0 (U1Rx) and PB1 (U1Tx) at 9600 baud, 8N1,

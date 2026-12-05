@@ -1,0 +1,21 @@
+/* Linker configuration file for SmartHome (TM4C123GH6PM) */
+
+define memory mem with size = 4G;
+
+/* On-chip Flash: 256 KB (0x00000000 - 0x0003FFFF) */
+define region FLASH = mem:[from 0x00000000 to 0x0003FFFF];
+
+/* On-chip SRAM: 32 KB (0x20000000 - 0x20007FFF) */
+define region SRAM  = mem:[from 0x20000000 to 0x20007FFF];
+
+define block HEAP with alignment = 8, size = 0x00000000 { };
+
+initialize by copy { readwrite };
+
+/* Do not zero .noinit (the system stack lives here) */
+do not initialize { section .noinit };
+
+place at start of FLASH { readonly section .intvec };
+place in FLASH          { readonly };
+place at start of SRAM  { section VTABLE };
+place in SRAM           { readwrite, block HEAP };
