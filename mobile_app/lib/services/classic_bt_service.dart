@@ -36,6 +36,8 @@ class ClassicBtService {
       StreamController<String>.broadcast();
   final StreamController<bool> _connectionController =
       StreamController<bool>.broadcast();
+  final StreamController<String> _errorController =
+      StreamController<String>.broadcast();
 
   StreamSubscription<dynamic>? _eventSub;
   bool _connected = false;
@@ -51,6 +53,7 @@ class ClassicBtService {
 
   Stream<String> get incomingLines => _lineController.stream;
   Stream<bool> get connectionChanges => _connectionController.stream;
+  Stream<String> get errors => _errorController.stream;
   bool get isConnected => _connected;
 
   Future<bool> ensurePermissions() async {
@@ -139,6 +142,11 @@ class ClassicBtService {
       final connected = raw['connected'] == true;
       _connected = connected;
       _connectionController.add(connected);
+    } else if (type == 'error') {
+      final msg = raw['message'] as String?;
+      if (msg != null && msg.isNotEmpty) {
+        _errorController.add(msg);
+      }
     }
   }
 
@@ -146,5 +154,6 @@ class ClassicBtService {
     _eventSub?.cancel();
     _lineController.close();
     _connectionController.close();
+    _errorController.close();
   }
 }

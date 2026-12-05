@@ -24,6 +24,8 @@ class _ConnectSheetState extends State<ConnectSheet>
   String? _error;
 
   static const _bleUartHints = [
+    'hc-05',
+    'hc05',
     'hm-10',
     'hm10',
     'hmsoft',
@@ -150,11 +152,9 @@ class _ConnectSheetState extends State<ConnectSheet>
   }
 
   String _bleDisplayName(ScanResult r) {
-    if (r.device.platformName.isNotEmpty) return r.device.platformName;
-    if (r.advertisementData.advName.isNotEmpty) {
-      return r.advertisementData.advName;
-    }
-    return 'Unnamed BLE Device';
+    final platform = r.device.platformName.trim();
+    if (platform.isNotEmpty) return platform;
+    return r.advertisementData.advName.trim();
   }
 
   @override
@@ -360,7 +360,10 @@ class _ConnectSheetState extends State<ConnectSheet>
             stream: widget.controller.ble.scanResults,
             initialData: const [],
             builder: (_, snap) {
-              final raw = List<ScanResult>.from(snap.data ?? const []);
+              // Show only named BLE devices (hide unnamed beacons)
+              final raw = (snap.data ?? const <ScanResult>[])
+                  .where((r) => _bleDisplayName(r).isNotEmpty)
+                  .toList();
               raw.sort((a, b) {
                 final aHint = _isLikelyBleUart(a) ? 0 : 1;
                 final bHint = _isLikelyBleUart(b) ? 0 : 1;
@@ -371,7 +374,7 @@ class _ConnectSheetState extends State<ConnectSheet>
               if (raw.isEmpty) {
                 return Center(
                   child: Text(
-                    'Scanning for nearby BLE devices...\nIf you use an HC-05, switch to the HC-05 (Classic) tab.',
+                    'Scanning for named BLE devices...\nIf you use an HC-05, switch to the HC-05 (Classic) tab.',
                     textAlign: TextAlign.center,
                     style: theme.textTheme.bodySmall?.copyWith(
                       color: cs.onSurfaceVariant,

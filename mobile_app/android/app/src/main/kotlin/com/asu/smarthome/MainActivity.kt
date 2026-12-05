@@ -12,9 +12,7 @@ import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
-import java.io.BufferedReader
 import java.io.IOException
-import java.io.InputStreamReader
 import java.io.OutputStream
 import java.util.UUID
 import java.util.concurrent.Executors
@@ -94,12 +92,12 @@ class MainActivity : FlutterActivity() {
                 result.error("BT_OFF", "Please turn on Bluetooth first.", null)
                 return
             }
-            val devices = adapter.bondedDevices.orEmpty().map { dev ->
-                mapOf(
-                    "name" to (dev.name ?: "Unnamed Device"),
-                    "address" to dev.address
-                )
-            }
+            val devices = adapter.bondedDevices.orEmpty()
+                .mapNotNull { dev ->
+                    val name = dev.name?.trim()
+                    if (name.isNullOrEmpty()) null
+                    else mapOf("name" to name, "address" to dev.address)
+                }
             result.success(devices)
         } catch (se: SecurityException) {
             result.error(
@@ -126,7 +124,7 @@ class MainActivity : FlutterActivity() {
                 try {
                     adapter.cancelDiscovery()
                 } catch (_: SecurityException) {
-                    // Discovery cancellation is best-effort
+                    // Best-effort
                 }
 
                 val device: BluetoothDevice = adapter.getRemoteDevice(address)
@@ -159,47 +157,104 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    /**
+     * Tries insecure RFCOMM first (most stable for HC-05 on Android 12-15 because
+     * it avoids strict MITM encryption renegotiation drops), then secure RFCOMM,
+     * then channel-1 reflection fallback.
+     */
     @SuppressLint("MissingPermission")
     private fun connectRfcommWithFallback(device: BluetoothDevice): BluetoothSocket {
-        val secure = device.createRfcommSocketToServiceRecord(SPP_UUID)
+        var lastError: Exception? = null
+
+        // 1. Insecure SPP RFCOMM (preferred for paired HC-05 modules)
         try {
-            secure.connect()
-            return secure
-        } catch (primaryError: IOException) {
-            try {
-                secure.close()
-            } catch (_: IOException) {
-            }
-            // Fallback to insecure RFCOMM (helps with some HC-05 modules on newer Android)
             val insecure = device.createInsecureRfcommSocketToServiceRecord(SPP_UUID)
             try {
                 insecure.connect()
                 return insecure
-            } catch (_: IOException) {
-                try {
-                    insecure.close()
-                } catch (_: IOException) {
-                }
-                throw primaryError
+            } catch (e: IOException) {
+                try { insecure.close() } catch (_: IOException) {}
+                lastError = e
             }
+        } catch (e: Exception) {
+            lastError = e
         }
+
+        // 2. Standard secure SPP RFCOMM
+        try {
+            val secure = device.createRfcommSocketToServiceRecord(SPP_UUID)
+            try {
+                secure.connect()
+                return secure
+            } catch (e: IOException) {
+                try { secure.close() } catch (_: IOException) {}
+                lastError = e
+            }
+        } catch (e: Exception) {
+            lastError = e
+        }
+
+        // 3. Direct RFCOMM channel 1 reflection fallback
+        try {
+            val method = device.javaClass.getMethod(
+                "createInsecureRfcommSocket",
+                Int::class.javaPrimitiveType
+            )
+            val fallback = method.invoke(device, 1) as BluetoothSocket
+            try {
+                fallback.connect()
+                return fallback
+            } catch (e: IOException) {
+                try { fallback.close() } catch (_: IOException) {}
+                lastError = e
+            }
+        } catch (e: Exception) {
+            lastError = e
+        }
+
+        throw IOException(lastError?.message ?: "RFCOMM connection failed")
     }
 
+    /**
+     * Raw byte-stream reader (matches Serial Bluetooth Terminal behavior):
+     * buffers ASCII bytes and emits complete '\n'-terminated lines.
+     */
     private fun startReaderThread(socket: BluetoothSocket) {
         val thread = Thread {
+            val buffer = ByteArray(1024)
+            val lineBuf = StringBuilder()
+            var disconnectReason: String? = null
+
             try {
-                val reader = BufferedReader(InputStreamReader(socket.inputStream, Charsets.UTF_8))
+                val input = socket.inputStream
                 while (!Thread.currentThread().isInterrupted && activeSocket === socket) {
-                    val line = reader.readLine() ?: break
-                    val clean = line.replace("\r", "").trim()
-                    if (clean.isNotEmpty()) {
-                        emitEvent(mapOf("type" to "line", "data" to clean))
+                    val count = input.read(buffer)
+                    if (count < 0) {
+                        disconnectReason = "Remote closed connection (EOF)"
+                        break
+                    }
+                    if (count == 0) continue
+
+                    for (i in 0 until count) {
+                        val ch = (buffer[i].toInt() and 0xFF).toChar()
+                        if (ch == '\n') {
+                            val line = lineBuf.toString().replace("\r", "").trim()
+                            lineBuf.setLength(0)
+                            if (line.isNotEmpty()) {
+                                emitEvent(mapOf("type" to "line", "data" to line))
+                            }
+                        } else if (ch != '\r' && lineBuf.length < 256) {
+                            lineBuf.append(ch)
+                        }
                     }
                 }
-            } catch (_: IOException) {
-                // Socket closed or out of range
+            } catch (e: IOException) {
+                disconnectReason = e.message ?: "Bluetooth socket IO error"
             } finally {
                 if (activeSocket === socket) {
+                    disconnectReason?.let { reason ->
+                        emitEvent(mapOf("type" to "error", "message" to reason))
+                    }
                     closeSocket(notifyFlutter = true)
                 }
             }
@@ -214,7 +269,7 @@ class MainActivity : FlutterActivity() {
             try {
                 val out = outputStream
                     ?: throw IOException("Not connected to HC-05.")
-                val bytes = "$line\n".toByteArray(Charsets.UTF_8)
+                val bytes = "$line\n".toByteArray(Charsets.ISO_8859_1)
                 out.write(bytes)
                 out.flush()
                 mainHandler.post { result.success(null) }

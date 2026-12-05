@@ -28,6 +28,7 @@ class SmartHomeController extends ChangeNotifier {
 
   StreamSubscription<String>? _classicLineSub;
   StreamSubscription<bool>? _classicConnSub;
+  StreamSubscription<String>? _classicErrSub;
   StreamSubscription<String>? _bleLineSub;
   StreamSubscription<bool>? _bleConnSub;
 
@@ -54,6 +55,9 @@ class SmartHomeController extends ChangeNotifier {
       if (_transport == _ActiveTransport.classic) {
         _handleConnectionChange(connected);
       }
+    });
+    _classicErrSub = classicBt.errors.listen((msg) {
+      _appendConsole('ERR', msg);
     });
     _bleLineSub = ble.incomingLines.listen((line) {
       if (_transport == _ActiveTransport.ble) _handleIncomingLine(line);
@@ -367,6 +371,7 @@ class SmartHomeController extends ChangeNotifier {
     _statusSnapshotTimer?.cancel();
     _classicLineSub?.cancel();
     _classicConnSub?.cancel();
+    _classicErrSub?.cancel();
     _bleLineSub?.cancel();
     _bleConnSub?.cancel();
     classicBt.dispose();

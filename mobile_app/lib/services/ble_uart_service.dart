@@ -108,15 +108,8 @@ class BleUartService {
       timeout: const Duration(seconds: 10),
     );
 
-    // Best-effort MTU increase (HM-10 stays at 23 bytes, which we handle cleanly)
-    if (Platform.isAndroid) {
-      try {
-        await device.requestMtu(247);
-      } catch (_) {
-        // Ignore if the peripheral does not support larger MTU
-      }
-    }
-
+    // Keep default 23-byte BLE MTU (requesting MTU 247 causes many cheap
+    // BLE UART modules to drop the connection after 1-2 seconds).
     final services = await device.discoverServices();
     final endpoint = _findUartEndpoint(services);
     if (endpoint == null) {
@@ -133,8 +126,11 @@ class BleUartService {
     await endpoint.rxNotifyChar.setNotifyValue(true);
     _rxSub = endpoint.rxNotifyChar.onValueReceived.listen(_onBytesReceived);
 
+    var sawConnected = false;
     _connSub = device.connectionState.listen((state) {
-      if (state == BluetoothConnectionState.disconnected) {
+      if (state == BluetoothConnectionState.connected) {
+        sawConnected = true;
+      } else if (sawConnected && state == BluetoothConnectionState.disconnected) {
         _cleanupLocalState();
         _connectionController.add(false);
       }
