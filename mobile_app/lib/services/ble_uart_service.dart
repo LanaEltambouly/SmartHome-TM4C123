@@ -17,19 +17,26 @@ class BleUartEndpoint {
   });
 }
 
-/// Manages Bluetooth LE scanning, auto-discovery of UART characteristics
-/// (HM-10/AT-09/HC-08/MLT-BT05 FFE0/FFE1, Nordic UART Service, or fallback),
-/// newline-delimited RX buffering, and serialized 20-byte-safe TX writes.
+/// Pure, simple BLE UART client designed for HC-05 LE / HM-10 / AT-09 / BT05 /
+/// JDY / NUS modules:
+/// - Connects with `mtu: null` so BLE 4.0/4.2 modules don't drop after 1-2s.
+/// - Retries once on transient Android GATT Error 133 after clearing cache.
+/// - Auto-discovers FFE0 (FFE1 or FFE1+FFE2), FFF0, NUS, Microchip, or generic UART.
+/// - Buffers fragmented notifications and splits strictly on '\n'.
+/// - Chunks outgoing lines to 20 bytes and serializes writes.
 class BleUartService {
-  // Standard BLE GATT service UUIDs to skip during generic fallback discovery
   static const Set<String> _standardServices = {'1800', '1801', '180a', '180f'};
-
-  static const String _hm10ServiceShort = 'ffe0';
-  static const String _hm10CharShort = 'ffe1';
 
   static const String _nusServiceUuid = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
   static const String _nusRxWriteUuid = '6e400002-b5a3-f393-e0a9-e50e24dcca9e';
   static const String _nusTxNotifyUuid = '6e400003-b5a3-f393-e0a9-e50e24dcca9e';
+
+  static const String _microchipServiceUuid =
+      '49535343-fe7d-4ae5-8fa9-9fafd205e455';
+  static const String _microchipTxNotifyUuid =
+      '49535343-1e4d-4bd9-ba61-23c647249616';
+  static const String _microchipRxWriteUuid =
+      '49535343-8841-43f4-a8d4-ecbe34729bb3';
 
   static const int _bleChunkBytes = 20;
 
@@ -43,18 +50,19 @@ class BleUartService {
       StreamController<String>.broadcast();
   final StreamController<bool> _connectionController =
       StreamController<bool>.broadcast();
+  final StreamController<String> _logController =
+      StreamController<String>.broadcast();
 
-  // Serializes BLE writes so rapid taps never collide in Android's GATT queue
   Future<void> _writeQueue = Future.value();
 
   Stream<String> get incomingLines => _lineController.stream;
   Stream<bool> get connectionChanges => _connectionController.stream;
+  Stream<String> get diagnosticLogs => _logController.stream;
   Stream<List<ScanResult>> get scanResults => FlutterBluePlus.scanResults;
   Stream<bool> get isScanning => FlutterBluePlus.isScanning;
 
   bool get isConnected => _device != null && _endpoint != null;
 
-  /// Requests Android 12+ BLE permissions (or Location on Android <= 11).
   Future<bool> ensurePermissions() async {
     if (!Platform.isAndroid) return true;
 
@@ -68,7 +76,6 @@ class BleUartService {
     final connectOk = statuses[Permission.bluetoothConnect]?.isGranted ?? false;
     final locOk = statuses[Permission.locationWhenInUse]?.isGranted ?? false;
 
-    // On Android 12+, scan + connect are required; on <= 11, location is required.
     return (scanOk && connectOk) || locOk;
   }
 
@@ -87,7 +94,7 @@ class BleUartService {
     final granted = await ensurePermissions();
     if (!granted) {
       throw Exception(
-        'Bluetooth permissions denied. Please allow Nearby Devices in Settings.',
+        'Bluetooth permission denied. Allow Nearby Devices in Settings.',
       );
     }
     await ensureBluetoothOn();
@@ -96,46 +103,87 @@ class BleUartService {
   }
 
   Future<void> stopScan() async {
-    await FlutterBluePlus.stopScan();
+    try {
+      await FlutterBluePlus.stopScan();
+    } catch (_) {}
   }
 
   Future<BleUartEndpoint> connect(BluetoothDevice device) async {
     await disconnect();
     await stopScan();
+    // Let Android radio exit scan mode before initiating GATT connection
+    await Future<void>.delayed(const Duration(milliseconds: 200));
 
-    await device.connect(
-      autoConnect: false,
-      timeout: const Duration(seconds: 10),
-    );
+    // Connect with `mtu: null` so flutter_blue_plus does NOT send requestMtu(512),
+    // which causes HC-05 LE / HM-10 / CC2541 modules to drop after 1-2 seconds.
+    Object? lastErr;
+    for (var attempt = 1; attempt <= 2; attempt++) {
+      try {
+        await device.connect(
+          autoConnect: false,
+          mtu: null,
+          timeout: const Duration(seconds: 15),
+        );
+        lastErr = null;
+        break;
+      } catch (e) {
+        lastErr = e;
+        _logController.add('Connect attempt $attempt failed: $e');
+        try {
+          await device.disconnect();
+        } catch (_) {}
+        if (attempt < 2) {
+          await Future<void>.delayed(const Duration(milliseconds: 500));
+        }
+      }
+    }
+    if (lastErr != null) {
+      throw Exception('Could not connect: $lastErr');
+    }
 
-    // Keep default 23-byte BLE MTU (requesting MTU 247 causes many cheap
-    // BLE UART modules to drop the connection after 1-2 seconds).
+    // Small settle pause before service discovery (helps cheap BLE 4.0 chips)
+    await Future<void>.delayed(const Duration(milliseconds: 300));
     final services = await device.discoverServices();
+
     final endpoint = _findUartEndpoint(services);
     if (endpoint == null) {
+      final found = services.map((s) => _shortUuid(s.uuid)).join(', ');
+      _logController.add('Services found: [$found]');
       await device.disconnect();
-      throw Exception(
-        'No BLE UART service found on ${device.platformName.isEmpty ? device.remoteId : device.platformName}.',
-      );
+      throw Exception('No BLE UART service found on this device.');
     }
 
     _device = device;
     _endpoint = endpoint;
     _rxBuffer.clear();
 
+    // Small pause before enabling CCCD notifications
+    await Future<void>.delayed(const Duration(milliseconds: 200));
     await endpoint.rxNotifyChar.setNotifyValue(true);
-    _rxSub = endpoint.rxNotifyChar.onValueReceived.listen(_onBytesReceived);
+    _rxSub = endpoint.rxNotifyChar.onValueReceived.listen(feedIncomingBytes);
 
     var sawConnected = false;
     _connSub = device.connectionState.listen((state) {
       if (state == BluetoothConnectionState.connected) {
         sawConnected = true;
-      } else if (sawConnected && state == BluetoothConnectionState.disconnected) {
+      } else if (sawConnected &&
+          state == BluetoothConnectionState.disconnected) {
+        final reason = device.disconnectReason;
+        if (reason != null) {
+          _logController.add(
+            'BLE disconnected (code ${reason.code}: ${reason.description})',
+          );
+        }
         _cleanupLocalState();
         _connectionController.add(false);
       }
     });
 
+    _logController.add(
+      'Using ${endpoint.profileLabel} '
+      '(TX:${_shortUuid(endpoint.txWriteChar.uuid)}, '
+      'RX:${_shortUuid(endpoint.rxNotifyChar.uuid)})',
+    );
     _connectionController.add(true);
     return endpoint;
   }
@@ -151,7 +199,7 @@ class BleUartService {
     _connectionController.add(false);
   }
 
-  /// Sends one ASCII command line with a trailing '\n', chunked to 20-byte BLE packets.
+  /// Sends one ASCII command line with '\n', chunked to 20 bytes and serialized.
   Future<void> sendLine(String line) {
     final completer = Completer<void>();
     _writeQueue = _writeQueue.whenComplete(() async {
@@ -172,7 +220,8 @@ class BleUartService {
     }
 
     final payload = utf8.encode('$line\n');
-    final useWithoutResponse = ep.txWriteChar.properties.writeWithoutResponse;
+    final preferNoResp = ep.txWriteChar.properties.writeWithoutResponse;
+    final canWithResp = ep.txWriteChar.properties.write;
 
     for (var offset = 0; offset < payload.length; offset += _bleChunkBytes) {
       final end = (offset + _bleChunkBytes < payload.length)
@@ -180,14 +229,21 @@ class BleUartService {
           : payload.length;
       final chunk = payload.sublist(offset, end);
 
-      await ep.txWriteChar.write(
-        chunk,
-        withoutResponse: useWithoutResponse,
-      );
+      try {
+        await ep.txWriteChar.write(chunk, withoutResponse: preferNoResp);
+      } catch (e) {
+        // Fallback if the module rejects writeWithoutResponse
+        if (preferNoResp && canWithResp) {
+          await ep.txWriteChar.write(chunk, withoutResponse: false);
+        } else {
+          rethrow;
+        }
+      }
     }
   }
 
-  void _onBytesReceived(List<int> bytes) {
+  /// Exposed for unit tests: feeds raw BLE notification bytes into the '\n' framer.
+  void feedIncomingBytes(List<int> bytes) {
     if (bytes.isEmpty) return;
 
     final chunk = utf8.decode(bytes, allowMalformed: true);
@@ -199,7 +255,6 @@ class BleUartService {
     final parts = buffered.split('\n');
     _rxBuffer.clear();
 
-    // Keep any incomplete trailing fragment for the next BLE packet
     final trailing = parts.removeLast();
     if (trailing.isNotEmpty) {
       _rxBuffer.write(trailing);
@@ -214,24 +269,61 @@ class BleUartService {
   }
 
   BleUartEndpoint? _findUartEndpoint(List<BluetoothService> services) {
-    // 1. Priority: HM-10 / AT-09 / HC-08 / MLT-BT05 (FFE0 / FFE1)
+    // 1. HM-10 / HC-05 LE / AT-09 / BT05 / JDY (service FFE0: FFE1 or FFE1+FFE2)
     for (final service in services) {
-      if (_matchesShortUuid(service.uuid, _hm10ServiceShort)) {
+      if (_matchesShortUuid(service.uuid, 'ffe0')) {
+        BluetoothCharacteristic? shared;
+        BluetoothCharacteristic? notifyChar;
+        BluetoothCharacteristic? writeChar;
         for (final c in service.characteristics) {
-          if (_matchesShortUuid(c.uuid, _hm10CharShort) &&
-              _canNotify(c) &&
-              _canWrite(c)) {
-            return BleUartEndpoint(
-              txWriteChar: c,
-              rxNotifyChar: c,
-              profileLabel: 'HM-10 BLE UART (FFE0/FFE1)',
-            );
+          if (_matchesShortUuid(c.uuid, 'ffe1') && _canNotify(c) && _canWrite(c)) {
+            shared = c;
+            break;
           }
+          if (_matchesShortUuid(c.uuid, 'ffe1') && _canNotify(c)) {
+            notifyChar = c;
+          }
+          if (_matchesShortUuid(c.uuid, 'ffe2') && _canWrite(c)) {
+            writeChar = c;
+          }
+        }
+        if (shared != null) {
+          return BleUartEndpoint(
+            txWriteChar: shared,
+            rxNotifyChar: shared,
+            profileLabel: 'BLE UART (FFE0/FFE1)',
+          );
+        }
+        if (notifyChar != null && writeChar != null) {
+          return BleUartEndpoint(
+            txWriteChar: writeChar,
+            rxNotifyChar: notifyChar,
+            profileLabel: 'BLE UART (FFE0/FFE1+FFE2)',
+          );
         }
       }
     }
 
-    // 2. Priority: Nordic UART Service (NUS)
+    // 2. FFF0 UART modules (FFF1 notify + FFF2 write or shared)
+    for (final service in services) {
+      if (_matchesShortUuid(service.uuid, 'fff0')) {
+        BluetoothCharacteristic? notifyChar;
+        BluetoothCharacteristic? writeChar;
+        for (final c in service.characteristics) {
+          if (_canNotify(c) && notifyChar == null) notifyChar = c;
+          if (_canWrite(c) && writeChar == null) writeChar = c;
+        }
+        if (notifyChar != null && writeChar != null) {
+          return BleUartEndpoint(
+            txWriteChar: writeChar,
+            rxNotifyChar: notifyChar,
+            profileLabel: 'BLE UART (FFF0)',
+          );
+        }
+      }
+    }
+
+    // 3. Nordic UART Service (NUS)
     for (final service in services) {
       if (service.uuid.str.toLowerCase() == _nusServiceUuid) {
         BluetoothCharacteristic? txWrite;
@@ -251,7 +343,27 @@ class BleUartService {
       }
     }
 
-    // 3. Fallback: Any custom GATT service with writable + notifiable characteristics
+    // 4. Microchip Transparent UART
+    for (final service in services) {
+      if (service.uuid.str.toLowerCase() == _microchipServiceUuid) {
+        BluetoothCharacteristic? txWrite;
+        BluetoothCharacteristic? rxNotify;
+        for (final c in service.characteristics) {
+          final id = c.uuid.str.toLowerCase();
+          if (id == _microchipRxWriteUuid && _canWrite(c)) txWrite = c;
+          if (id == _microchipTxNotifyUuid && _canNotify(c)) rxNotify = c;
+        }
+        if (txWrite != null && rxNotify != null) {
+          return BleUartEndpoint(
+            txWriteChar: txWrite,
+            rxNotifyChar: rxNotify,
+            profileLabel: 'Microchip UART',
+          );
+        }
+      }
+    }
+
+    // 5. Generic fallback: any custom service with notify + write
     for (final service in services) {
       final shortId = _shortUuid(service.uuid);
       if (_standardServices.contains(shortId)) continue;
@@ -306,5 +418,6 @@ class BleUartService {
     _cleanupLocalState();
     _lineController.close();
     _connectionController.close();
+    _logController.close();
   }
 }

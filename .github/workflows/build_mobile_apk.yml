@@ -51,6 +51,10 @@ jobs:
         working-directory: mobile_app
         run: flutter analyze --no-fatal-infos
 
+      - name: Run automated protocol & BLE framing tests
+        working-directory: mobile_app
+        run: flutter test
+
       - name: Build Android Release APK
         working-directory: mobile_app
         run: flutter build apk --release

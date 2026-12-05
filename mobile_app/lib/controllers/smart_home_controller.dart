@@ -7,30 +7,22 @@ import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 import '../models/door_log_entry.dart';
 import '../models/smart_home_state.dart';
 import '../services/ble_uart_service.dart';
-import '../services/classic_bt_service.dart';
 import '../services/door_log_storage.dart';
 
-enum _ActiveTransport { none, classic, ble }
-
-/// Connects Bluetooth (HC-05 Classic SPP or BLE UART) with the TM4C123 protocol:
+/// Connects the BLE UART stream with the TM4C123 ASCII protocol:
 ///   App -> Board: LAMP:1|0, PLUG:1|0, LIMIT:<int>, STATUS?
 ///   Board -> App: TEMP:<float>, DOOR:OPEN|CLOSED, ALARM:1|0, ACK:<cmd>,
 ///                 and LAMP:1|0 / PLUG:1|0 in response to STATUS?
 class SmartHomeController extends ChangeNotifier {
-  final ClassicBtService classicBt;
   final BleUartService ble;
   final DoorLogStorage _doorStorage;
 
   SmartHomeState _state = const SmartHomeState();
   SmartHomeState get state => _state;
 
-  _ActiveTransport _transport = _ActiveTransport.none;
-
-  StreamSubscription<String>? _classicLineSub;
-  StreamSubscription<bool>? _classicConnSub;
-  StreamSubscription<String>? _classicErrSub;
-  StreamSubscription<String>? _bleLineSub;
-  StreamSubscription<bool>? _bleConnSub;
+  StreamSubscription<String>? _lineSub;
+  StreamSubscription<bool>? _connSub;
+  StreamSubscription<String>? _diagSub;
 
   // Prevents initial STATUS? snapshot from adding fake entries to the door log
   bool _awaitingStatusSnapshot = false;
@@ -42,32 +34,17 @@ class SmartHomeController extends ChangeNotifier {
   static const int _maxConsoleLines = 100;
 
   SmartHomeController({
-    ClassicBtService? classicBtService,
     BleUartService? bleService,
     DoorLogStorage? doorStorage,
-  })  : classicBt = classicBtService ?? ClassicBtService(),
-        ble = bleService ?? BleUartService(),
+    bool autoLoadLog = true,
+  })  : ble = bleService ?? BleUartService(),
         _doorStorage = doorStorage ?? DoorLogStorage() {
-    _classicLineSub = classicBt.incomingLines.listen((line) {
-      if (_transport == _ActiveTransport.classic) _handleIncomingLine(line);
-    });
-    _classicConnSub = classicBt.connectionChanges.listen((connected) {
-      if (_transport == _ActiveTransport.classic) {
-        _handleConnectionChange(connected);
-      }
-    });
-    _classicErrSub = classicBt.errors.listen((msg) {
-      _appendConsole('ERR', msg);
-    });
-    _bleLineSub = ble.incomingLines.listen((line) {
-      if (_transport == _ActiveTransport.ble) _handleIncomingLine(line);
-    });
-    _bleConnSub = ble.connectionChanges.listen((connected) {
-      if (_transport == _ActiveTransport.ble) {
-        _handleConnectionChange(connected);
-      }
-    });
-    _loadDoorLog();
+    _lineSub = ble.incomingLines.listen(_handleIncomingLine);
+    _connSub = ble.connectionChanges.listen(_handleConnectionChange);
+    _diagSub = ble.diagnosticLogs.listen((msg) => _appendConsole('BLE', msg));
+    if (autoLoadLog) {
+      _loadDoorLog();
+    }
   }
 
   Future<void> _loadDoorLog() async {
@@ -75,47 +52,9 @@ class SmartHomeController extends ChangeNotifier {
     _update(_state.copyWith(doorLog: saved));
   }
 
-  Future<void> connectClassic(ClassicBtDevice device) async {
-    await disconnect();
-    _transport = _ActiveTransport.classic;
-
-    _update(_state.copyWith(
-      connectionStatus: BleConnectionStatus.connecting,
-      connectedDeviceName: device.name,
-      clearError: true,
-    ));
-
-    try {
-      await classicBt.connect(device);
-      _update(_state.copyWith(
-        connectionStatus: BleConnectionStatus.connected,
-        connectedDeviceName: device.name,
-        connectedProfileLabel: 'HC-05 Classic (SPP)',
-        clearError: true,
-      ));
-      _appendConsole('SYS', 'Connected to ${device.name} (HC-05 Classic SPP)');
-
-      await Future<void>.delayed(const Duration(milliseconds: 250));
-      if (_state.isConnected && _transport == _ActiveTransport.classic) {
-        await requestStatus();
-      }
-    } catch (e) {
-      _transport = _ActiveTransport.none;
-      _update(_state.copyWith(
-        connectionStatus: BleConnectionStatus.disconnected,
-        clearConnectedDevice: true,
-        errorMessage: e.toString().replaceFirst('Exception: ', ''),
-      ));
-      rethrow;
-    }
-  }
-
   Future<void> connectBle(BluetoothDevice device) async {
-    await disconnect();
-    _transport = _ActiveTransport.ble;
-
-    final name = device.platformName.isNotEmpty
-        ? device.platformName
+    final name = device.platformName.trim().isNotEmpty
+        ? device.platformName.trim()
         : device.remoteId.str;
 
     _update(_state.copyWith(
@@ -134,13 +73,12 @@ class SmartHomeController extends ChangeNotifier {
       ));
       _appendConsole('SYS', 'Connected to $name (${endpoint.profileLabel})');
 
-      // Give HM-10 a brief moment after enabling notifications, then sync state
-      await Future<void>.delayed(const Duration(milliseconds: 250));
-      if (_state.isConnected && _transport == _ActiveTransport.ble) {
+      // Give HC-05 LE / HM-10 a moment after CCCD enable before sending STATUS?
+      await Future<void>.delayed(const Duration(milliseconds: 350));
+      if (_state.isConnected) {
         await requestStatus();
       }
     } catch (e) {
-      _transport = _ActiveTransport.none;
       _update(_state.copyWith(
         connectionStatus: BleConnectionStatus.disconnected,
         clearConnectedDevice: true,
@@ -151,17 +89,9 @@ class SmartHomeController extends ChangeNotifier {
   }
 
   Future<void> disconnect() async {
-    final prev = _transport;
-    _transport = _ActiveTransport.none;
-    if (prev == _ActiveTransport.classic) {
-      await classicBt.disconnect();
-    } else if (prev == _ActiveTransport.ble) {
-      await ble.disconnect();
-    }
+    await ble.disconnect();
     _clearTimersAndDisconnectState();
-    if (prev != _ActiveTransport.none) {
-      _appendConsole('SYS', 'Disconnected');
-    }
+    _appendConsole('SYS', 'Disconnected');
   }
 
   Future<void> setLamp(bool on) async {
@@ -222,13 +152,7 @@ class SmartHomeController extends ChangeNotifier {
   Future<void> _sendCommand(String cmd) async {
     try {
       _appendConsole('TX', cmd);
-      if (_transport == _ActiveTransport.classic) {
-        await classicBt.sendLine(cmd);
-      } else if (_transport == _ActiveTransport.ble) {
-        await ble.sendLine(cmd);
-      } else {
-        throw Exception('Not connected to a Bluetooth device.');
-      }
+      await ble.sendLine(cmd);
     } catch (e) {
       _update(_state.copyWith(
         lampPending: false,
@@ -241,9 +165,12 @@ class SmartHomeController extends ChangeNotifier {
   }
 
   void _handleConnectionChange(bool connected) {
-    if (!connected &&
-        _state.connectionStatus != BleConnectionStatus.disconnected) {
-      _transport = _ActiveTransport.none;
+    if (connected) {
+      _update(_state.copyWith(
+        connectionStatus: BleConnectionStatus.connected,
+        clearError: true,
+      ));
+    } else if (_state.connectionStatus != BleConnectionStatus.disconnected) {
       _clearTimersAndDisconnectState();
       _appendConsole('SYS', 'Connection lost');
     }
@@ -299,7 +226,6 @@ class SmartHomeController extends ChangeNotifier {
       if (active && !_state.alarmActive) {
         HapticFeedback.heavyImpact();
       }
-      // ALARM is the final line of Protocol_SendStatus(), so end snapshot mode
       _awaitingStatusSnapshot = false;
       _statusSnapshotTimer?.cancel();
       _update(_state.copyWith(alarmActive: active));
@@ -369,12 +295,9 @@ class SmartHomeController extends ChangeNotifier {
     _plugPendingTimer?.cancel();
     _limitPendingTimer?.cancel();
     _statusSnapshotTimer?.cancel();
-    _classicLineSub?.cancel();
-    _classicConnSub?.cancel();
-    _classicErrSub?.cancel();
-    _bleLineSub?.cancel();
-    _bleConnSub?.cancel();
-    classicBt.dispose();
+    _lineSub?.cancel();
+    _connSub?.cancel();
+    _diagSub?.cancel();
     ble.dispose();
     super.dispose();
   }
